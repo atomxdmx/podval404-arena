@@ -1,4 +1,4 @@
-import * as THREE from './three.module.js?v=podval404-arena-1';
+import * as THREE from './three.module.js?v=podval404-arena-2';
 
 (() => {
   const $ = (s) => document.querySelector(s);
@@ -438,11 +438,11 @@ import * as THREE from './three.module.js?v=podval404-arena-1';
       if (e.pointerType === 'touch') {
         if (!touch || touch.id !== e.pointerId) return;
         const dx = e.clientX - touch.x, dy = e.clientY - touch.y; touch.x = e.clientX; touch.y = e.clientY;
-        aimYaw = clamp(aimYaw - dx * .006, -1.55, 1.55); aimPitch = clamp(aimPitch - dy * .004, -.28, .32);
+        aimYaw = clamp(aimYaw + dx * .006, -1.55, 1.55); aimPitch = clamp(aimPitch - dy * .004, -.28, .32);
       } else {
         const nx = clamp((e.clientX - rect.left) / Math.max(1, rect.width) - .5, -.5, .5);
         const ny = clamp((e.clientY - rect.top) / Math.max(1, rect.height) - .5, -.5, .5);
-        aimYaw = nx * 3.0; aimPitch = -ny * .5;
+        aimYaw = -nx * 3.0; aimPitch = -ny * .5;
       }
       updateInput();
     });
@@ -513,7 +513,7 @@ import * as THREE from './three.module.js?v=podval404-arena-1';
     if (['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)) return;
     if (['KeyW','KeyA','KeyS','KeyD','ArrowLeft','ArrowRight','KeyF'].includes(e.code)) { e.preventDefault(); keySet.add(e.code); updateInput(); }
     if (e.repeat) return;
-    if (e.code === 'KeyJ') doAttack('left'); if (e.code === 'KeyK') doAttack('right'); if (e.code === 'KeyQ' && !$('#kickButton').classList.contains('hidden')) doAttack('kick');
+    if (e.code === 'KeyQ') doAttack('left'); if (e.code === 'KeyE') doAttack('right'); if (e.code === 'KeyC' && !$('#kickButton').classList.contains('hidden')) doAttack('kick');
   });
   document.addEventListener('keyup', (e) => { keySet.delete(e.code); updateInput(); });
   window.addEventListener('blur', () => { keySet.clear(); touchSet.clear(); updateInput(); });
