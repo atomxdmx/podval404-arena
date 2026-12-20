@@ -57,6 +57,8 @@ import * as THREE from './three.module.js?v=podval404-arena-2';
     if (desired === 'fight') { initArena(); resizeArena(); }
   }
   function enterRoom(code, playerId, role, initial) {
+    const focused = document.activeElement;
+    if (['INPUT', 'TEXTAREA'].includes(focused?.tagName)) focused.blur();
     session = { code, playerId, role }; state = initial;
     $entry.classList.add('hidden'); $game.classList.remove('hidden');
     $('#roomCodeTop').textContent = code; $('#roomCode').textContent = code; $('#roomPill').classList.remove('hidden');
@@ -510,7 +512,8 @@ import * as THREE from './three.module.js?v=podval404-arena-2';
     button.addEventListener('click', () => { touchSet.add(dir); updateInput(); setTimeout(() => { touchSet.delete(dir); updateInput(); }, 260); });
   });
   document.addEventListener('keydown', (e) => {
-    if (['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)) return;
+    const focused = document.activeElement;
+    if (['INPUT', 'TEXTAREA'].includes(focused?.tagName) && focused.offsetParent !== null) return;
     if (['KeyW','KeyA','KeyS','KeyD','ArrowLeft','ArrowRight','KeyF'].includes(e.code)) { e.preventDefault(); keySet.add(e.code); updateInput(); }
     if (e.repeat) return;
     if (e.code === 'KeyQ') doAttack('left'); if (e.code === 'KeyE') doAttack('right'); if (e.code === 'KeyC' && !$('#kickButton').classList.contains('hidden')) doAttack('kick');
