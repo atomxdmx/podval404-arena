@@ -1,4 +1,4 @@
-import * as THREE from './three.module.js?v=podval404-arena-2';
+import * as THREE from './three.module.js?v=podval404-arena-3';
 
 (() => {
   const $ = (s) => document.querySelector(s);
