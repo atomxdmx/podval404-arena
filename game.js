@@ -170,7 +170,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     }
   }
   function startHeartbeat() {
-    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 80);
+    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 33);
   }
   function startHostClock() {
     clearInterval(hostTimer); hostTimer = setInterval(() => {
@@ -183,16 +183,16 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
           const v = p.input, mag = Math.hypot(v.x, v.z) || 1, blockScale = v.block ? .57 : 1;
           const crouchScale = v.crouch ? .52 : 1;
           const speed = 3.5 * p.speed * blockScale * crouchScale;
-          p.x = clamp(p.x + (v.x / mag) * speed * .04, -6.1, 6.1);
-          p.z = clamp(p.z + (v.z / mag) * speed * .04, -3.7, 3.7);
+          p.x = clamp(p.x + (v.x / mag) * speed * .02, -6.1, 6.1);
+          p.z = clamp(p.z + (v.z / mag) * speed * .02, -3.7, 3.7);
         }
         if (now >= state.phaseEndsAt) endRound();
       } else if (state.phase === 'break' && now >= state.phaseEndsAt) {
         for (const p of state.players) if (!p.chosenOffer && state.offers?.[p.id]) applyItem(p, items[state.offers[p.id][Math.floor(Math.random() * 3)].itemIndex]);
         startRound();
       }
-      if (now - lastSnapshotAt >= 100) { lastSnapshotAt = now; broadcast(); }
-    }, 40);
+      if (now - lastSnapshotAt >= 33) { lastSnapshotAt = now; broadcast(); }
+    }, 20);
   }
   function startRound() {
     state.round = Math.min(5, state.round + 1); state.phase = 'fight'; state.phaseEndsAt = Date.now() + ROUND_MS;
