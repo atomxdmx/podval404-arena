@@ -191,7 +191,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
         for (const p of state.players) if (!p.chosenOffer && state.offers?.[p.id]) applyItem(p, items[state.offers[p.id][Math.floor(Math.random() * 3)].itemIndex]);
         startRound();
       }
-      if (now - lastSnapshotAt >= 33) { lastSnapshotAt = now; broadcast(); }
+      if (now - lastSnapshotAt >= 16) { lastSnapshotAt = now; broadcast(); }
     }, 20);
   }
   function startRound() {
@@ -476,7 +476,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     if (!renderer || !state || state.phase !== 'fight') return;
     const self = playerById(session?.playerId), enemy = state.players.find((p) => p.id !== session?.playerId && p.online);
     if (!self || !enemy) return;
-    const now = performance.now(); const frameDelta = Math.min(.05, Math.max(0, (now - (visualFrameAt || now)) / 1000)); visualFrameAt = now; const follow = 1 - Math.exp(-24 * frameDelta); viewYaw += (aimYaw - viewYaw) * .2; viewPitch += (aimPitch - viewPitch) * .2; const visualPosition = (p) => { let v = visualPositions.get(p.id); if (!v) { v = { x: p.x, z: p.z }; visualPositions.set(p.id, v); } v.x += (p.x - v.x) * follow; v.z += (p.z - v.z) * follow; return v; }; const selfPos = visualPosition(self); camera.position.set(selfPos.x, 1.64 - (self.crouching ? .42 : 0), selfPos.z); const baseYaw = self.id === 'guest' ? Math.PI / 2 : -Math.PI / 2; camera.rotation.order = 'YXZ'; camera.rotation.y = baseYaw + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
+    const now = performance.now(); const frameDelta = Math.min(.05, Math.max(0, (now - (visualFrameAt || now)) / 1000)); visualFrameAt = now; const follow = 1 - Math.exp(-24 * frameDelta); viewYaw += (aimYaw - viewYaw) * .2; viewPitch += (aimPitch - viewPitch) * .2; const visualPosition = (p) => { let v = visualPositions.get(p.id); if (!v) { v = { x: p.x, z: p.z }; visualPositions.set(p.id, v); } v.x += (p.x - v.x) * follow; v.z += (p.z - v.z) * follow; return v; }; let selfPos = visualPosition(self); if (session?.role === 'guest') { let predicted = visualPositions.get('__guest_prediction'); if (!predicted) { predicted = { x: self.x, z: self.z }; visualPositions.set('__guest_prediction', predicted); } const speed = 3.5 * (self.speed || 1) * (input.block ? .57 : 1) * (input.crouch ? .52 : 1); predicted.x = clamp(predicted.x + input.x * speed * frameDelta, -6.1, 6.1); predicted.z = clamp(predicted.z + input.z * speed * frameDelta, -3.7, 3.7); const correction = 1 - Math.exp(-12 * frameDelta); predicted.x += (self.x - predicted.x) * correction; predicted.z += (self.z - predicted.z) * correction; selfPos = predicted; } else visualPositions.delete('__guest_prediction'); camera.position.set(selfPos.x, 1.64 - (self.crouching ? .42 : 0), selfPos.z); const baseYaw = self.id === 'guest' ? Math.PI / 2 : -Math.PI / 2; camera.rotation.order = 'YXZ'; camera.rotation.y = baseYaw + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
     // Keep the 3D opponent facing the camera and animate each visible blocky limb locally.
     for (const p of state.players) {
       if (p.id === self.id || !p.online) continue;
