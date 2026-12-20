@@ -146,7 +146,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     guest.lastSeen = now;
     if (message.type === 'input') {
       from._podInputTimes = (from._podInputTimes || []).filter((t) => now - t < 1000);
-      if (from._podInputTimes.length >= 40) return;
+      if (from._podInputTimes.length >= 120) return;
       from._podInputTimes.push(now);
       guest.input = { x: clamp(message.x, -1, 1), z: clamp(message.z, -1, 1), block: message.block === true, crouch: message.crouch === true, yawOffset: clamp(message.yawOffset, -1.55, 1.55) };
       return;
@@ -170,7 +170,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     }
   }
   function startHeartbeat() {
-    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 33);
+    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 50);
   }
   function startHostClock() {
     clearInterval(hostTimer); hostTimer = setInterval(() => {
@@ -476,7 +476,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     if (!renderer || !state || state.phase !== 'fight') return;
     const self = playerById(session?.playerId), enemy = state.players.find((p) => p.id !== session?.playerId && p.online);
     if (!self || !enemy) return;
-    const now = performance.now(); const frameDelta = Math.min(.05, Math.max(0, (now - (visualFrameAt || now)) / 1000)); visualFrameAt = now; const follow = 1 - Math.exp(-24 * frameDelta); viewYaw += (aimYaw - viewYaw) * .2; viewPitch += (aimPitch - viewPitch) * .2; const visualPosition = (p) => { let v = visualPositions.get(p.id); if (!v) { v = { x: p.x, z: p.z }; visualPositions.set(p.id, v); } v.x += (p.x - v.x) * follow; v.z += (p.z - v.z) * follow; return v; }; let selfPos = visualPosition(self); if (session?.role === 'guest') { let predicted = visualPositions.get('__guest_prediction'); if (!predicted) { predicted = { x: self.x, z: self.z }; visualPositions.set('__guest_prediction', predicted); } const speed = 3.5 * (self.speed || 1) * (input.block ? .57 : 1) * (input.crouch ? .52 : 1); predicted.x = clamp(predicted.x + input.x * speed * frameDelta, -6.1, 6.1); predicted.z = clamp(predicted.z + input.z * speed * frameDelta, -3.7, 3.7); predicted.x += (self.x - predicted.x) * (1 - Math.exp(-5 * frameDelta)); predicted.z += (self.z - predicted.z) * (1 - Math.exp(-5 * frameDelta)); selfPos = predicted; } else visualPositions.delete('__guest_prediction'); camera.position.set(selfPos.x, 1.64 - (self.crouching ? .42 : 0), selfPos.z); const baseYaw = self.id === 'guest' ? Math.PI / 2 : -Math.PI / 2; camera.rotation.order = 'YXZ'; camera.rotation.y = baseYaw + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
+    const now = performance.now(); const frameDelta = Math.min(.05, Math.max(0, (now - (visualFrameAt || now)) / 1000)); visualFrameAt = now; const follow = 1 - Math.exp(-24 * frameDelta); viewYaw += (aimYaw - viewYaw) * .2; viewPitch += (aimPitch - viewPitch) * .2; const visualPosition = (p) => { let v = visualPositions.get(p.id); if (!v) { v = { x: p.x, z: p.z }; visualPositions.set(p.id, v); } v.x += (p.x - v.x) * follow; v.z += (p.z - v.z) * follow; return v; }; const selfPos = visualPosition(self); camera.position.set(selfPos.x, 1.64 - (self.crouching ? .42 : 0), selfPos.z); const baseYaw = self.id === 'guest' ? Math.PI / 2 : -Math.PI / 2; camera.rotation.order = 'YXZ'; camera.rotation.y = baseYaw + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
     // Keep the 3D opponent facing the camera and animate each visible blocky limb locally.
     for (const p of state.players) {
       if (p.id === self.id || !p.online) continue;
