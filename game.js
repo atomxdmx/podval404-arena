@@ -36,7 +36,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   const me = () => playerById(session?.playerId);
   function snapshot() {
     const copy = JSON.parse(JSON.stringify(state));
-    for (const p of copy.players) { p.blocking = !!p.input?.block; p.crouching = !!p.input?.crouch; p.facingYaw = (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2) + clamp(p.input?.yawOffset ?? 0, -1.55, 1.55); delete p.input; delete p.lastPunch; delete p.lastKick; delete p.lastSeen; }
+    for (const p of copy.players) { p.blocking = !!p.input?.block; p.crouching = !!p.input?.crouch; p.facingYaw = (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2) + Math.PI + clamp(p.input?.yawOffset ?? 0, -1.55, 1.55); delete p.input; delete p.lastPunch; delete p.lastKick; delete p.lastSeen; }
     return copy;
   }
   function broadcast() {
