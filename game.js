@@ -20,7 +20,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   let keySet = new Set(), touchSet = new Set(), pending = new Map(), requestNo = 0;
   let lastSnapshotAt = 0, lastStateSig = '', currentOfferId = '', lastActionId = '', screenPhase = '', matchTimerUi = 0;
   let scene, camera, renderer, arenaReady = false, enemyRig = null, ownHands = {}, kickBoot = null, blockShield = null, worldFighters = new Map(), renderFrame = 0, bloodBits = [];
-  let hitMessageTimer = 0, punchAnimation = { left: 0, right: 0, kick: 0 }, actionSerial = 0, visualPositions = new Map(), visualFrameAt = 0;
+  let hitMessageTimer = 0, punchAnimation = { left: 0, right: 0, kick: 0 }, actionSerial = 0, visualPositions = new Map(), worldMotion = new Map(), visualFrameAt = 0, lastMovementAt = 0;
   const clamp = (n, min, max) => Math.max(min, Math.min(max, Number.isFinite(n) ? n : 0));
   const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const cleanName = (s) => String(s || '').replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 18) || 'Боец';
@@ -148,7 +148,9 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       from._podInputTimes = (from._podInputTimes || []).filter((t) => now - t < 1000);
       if (from._podInputTimes.length >= 120) return;
       from._podInputTimes.push(now);
+      if (session?.role === 'host' && state.phase === 'fight') advanceMovement(now);
       guest.input = { x: clamp(message.x, -1, 1), z: clamp(message.z, -1, 1), block: message.block === true, crouch: message.crouch === true, yawOffset: clamp(message.yawOffset, -1.55, 1.55) };
+      if (session?.role === 'host' && state.phase === 'fight') broadcast();
       return;
     }
     if (message.type === 'leave') { markGuestOffline(from); return; }
@@ -170,7 +172,18 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     }
   }
   function startHeartbeat() {
-    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 50);
+    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 33);
+  }
+  function advanceMovement(now = Date.now()) {
+    if (!state || state.phase !== 'fight') { lastMovementAt = now; return; }
+    const dt = lastMovementAt ? clamp((now - lastMovementAt) / 1000, 0, .1) : .02; lastMovementAt = now;
+    for (const p of state.players) {
+      if (!p.online) continue;
+      const v = p.input, mag = Math.hypot(v.x, v.z) || 1, blockScale = v.block ? .57 : 1, crouchScale = v.crouch ? .52 : 1;
+      const speed = 3.5 * p.speed * blockScale * crouchScale;
+      p.x = clamp(p.x + (v.x / mag) * speed * dt, -6.1, 6.1);
+      p.z = clamp(p.z + (v.z / mag) * speed * dt, -3.7, 3.7);
+    }
   }
   function startHostClock() {
     clearInterval(hostTimer); hostTimer = setInterval(() => {
@@ -178,14 +191,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       const now = Date.now(), guest = playerById('guest');
       if (guest?.online && now - guest.lastSeen > 5500) { markGuestOffline(conn); return; }
       if (state.phase === 'fight') {
-        for (const p of state.players) {
-          if (!p.online) continue;
-          const v = p.input, mag = Math.hypot(v.x, v.z) || 1, blockScale = v.block ? .57 : 1;
-          const crouchScale = v.crouch ? .52 : 1;
-          const speed = 3.5 * p.speed * blockScale * crouchScale;
-          p.x = clamp(p.x + (v.x / mag) * speed * .02, -6.1, 6.1);
-          p.z = clamp(p.z + (v.z / mag) * speed * .02, -3.7, 3.7);
-        }
+        advanceMovement(now);
         if (now >= state.phaseEndsAt) endRound();
       } else if (state.phase === 'break' && now >= state.phaseEndsAt) {
         for (const p of state.players) if (!p.chosenOffer && state.offers?.[p.id]) applyItem(p, items[state.offers[p.id][Math.floor(Math.random() * 3)].itemIndex]);
@@ -195,7 +201,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     }, 20);
   }
   function startRound() {
-    state.round = Math.min(5, state.round + 1); state.phase = 'fight'; state.phaseEndsAt = Date.now() + ROUND_MS;
+    state.round = Math.min(5, state.round + 1); state.phase = 'fight'; lastMovementAt = Date.now(); state.phaseEndsAt = Date.now() + ROUND_MS;
     state.offers = null; state.offerId = '';
     const host = playerById('host'), guest = playerById('guest');
     if (host) { host.hp = host.maxHp; host.x = -3.1; host.z = 0; host.input = { x: 0, z: 0, block: false, yawOffset: 0 }; }
@@ -482,10 +488,10 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       if (p.id === self.id || !p.online) continue;
       const rig = fighterFor(p); const t = now / 1000;
       const awayX = p.x >= self.x ? 1 : -1; const recoil = state.lastAction?.target === p.id && state.lastAction.hit ? Math.max(0, 1 - (Date.now() - state.lastAction.at) / 300) : 0;
-      const enemyPos = visualPosition(p); rig.position.set(enemyPos.x + awayX * recoil * .14, .08 + Math.sin(t * 3.2) * .025 - (p.crouching ? .24 : 0), enemyPos.z); rig.rotation.y = Number.isFinite(p.facingYaw) ? p.facingYaw : (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2); rig.scale.y = p.crouching ? .78 : 1; rig.rotation.z = recoil * awayX * -.12;
+      const enemyPos = visualPosition(p); let motion = worldMotion.get(p.id); if (!motion) { motion = { x: enemyPos.x, z: enemyPos.z, phase: 0, blend: 0 }; worldMotion.set(p.id, motion); } const speedNow = frameDelta > .001 ? Math.hypot(enemyPos.x - motion.x, enemyPos.z - motion.z) / frameDelta : 0; motion.x = enemyPos.x; motion.z = enemyPos.z; motion.blend += ((speedNow > .18 ? 1 : 0) - motion.blend) * (1 - Math.exp(-10 * frameDelta)); motion.phase += speedNow * 5.4 * frameDelta; rig.position.set(enemyPos.x + awayX * recoil * .14, .08 + Math.abs(Math.sin(motion.phase * 2)) * .045 * motion.blend - (p.crouching ? .24 : 0), enemyPos.z); rig.rotation.y = Number.isFinite(p.facingYaw) ? p.facingYaw : (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2); rig.scale.y = p.crouching ? .78 : 1; rig.rotation.z = recoil * awayX * -.12;
       const blocking = !!p.blocking; rig.userData.shield.visible = blocking;
-      rig.userData.arms.forEach((arm, idx) => { const sideName = idx === 0 ? 'left' : 'right'; const act = state.lastAction; const punch = act?.actor === p.id && act.kind === sideName ? punchEnvelope((Date.now() - act.at) / 1000) : 0; arm.rotation.x = -.72 * (blocking ? 1 : 0) - .95 * punch; arm.rotation.z = (idx === 0 ? 1 : -1) * (.12 * punch); arm.position.z = .02 + .14 * (blocking ? 1 : 0) + .42 * punch; });
-      rig.userData.legs.forEach((leg, i) => { const act = state.lastAction, kick = act?.actor === p.id && act.kind === 'kick' ? punchEnvelope((Date.now() - act.at) / 1000, .7) : 0; leg.rotation.x = Math.sin(t * 4 + i * Math.PI) * .035 + (i === 0 ? 1 : -1) * kick * 1.15; });
+      rig.userData.arms.forEach((arm, idx) => { const sideName = idx === 0 ? 'left' : 'right'; const act = state.lastAction; const punch = act?.actor === p.id && act.kind === sideName ? punchEnvelope((Date.now() - act.at) / 1000) : 0; arm.rotation.x = -.72 * (blocking ? 1 : 0) - .95 * punch + Math.sin(motion.phase + (idx === 0 ? Math.PI : 0)) * .24 * motion.blend; arm.rotation.z = (idx === 0 ? 1 : -1) * (.12 * punch); arm.position.z = .02 + .14 * (blocking ? 1 : 0) + .42 * punch; });
+      rig.userData.legs.forEach((leg, i) => { const act = state.lastAction, kick = act?.actor === p.id && act.kind === 'kick' ? punchEnvelope((Date.now() - act.at) / 1000, .7) : 0; leg.rotation.x = Math.sin(motion.phase + i * Math.PI) * .62 * motion.blend + (i === 0 ? 1 : -1) * kick * 1.15; });
     }
     const guarding = input.block ? 1 : 0;
     if (blockShield) blockShield.visible = guarding > 0;
