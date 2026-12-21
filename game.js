@@ -521,7 +521,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   document.addEventListener('keydown', (e) => {
     const focused = document.activeElement;
     if (['INPUT', 'TEXTAREA'].includes(focused?.tagName) && focused.offsetParent !== null) return;
-    if (['KeyW','KeyA','KeyS','KeyD','ArrowLeft','ArrowRight','KeyF'].includes(e.code)) { e.preventDefault(); keySet.add(e.code); updateInput(); }
+    if (['KeyW','KeyA','KeyS','KeyD','ArrowLeft','ArrowRight','KeyF','ShiftLeft','ShiftRight'].includes(e.code)) { e.preventDefault(); keySet.add(e.code); updateInput(); }
     if (e.repeat) return;
     if (e.code === 'KeyQ') doAttack('left'); if (e.code === 'KeyE') doAttack('right'); if (e.code === 'KeyC' && !$('#kickButton').classList.contains('hidden')) doAttack('kick');
   });
