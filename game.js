@@ -5,23 +5,69 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   const PEER_OPTIONS = { host: '0.peerjs.com', port: 443, path: '/', secure: true, debug: 0 };
   const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const START_HP = 300, ROUND_MS = 60000, BREAK_MS = 20000;
+  const ARENA_X = 6.1, ARENA_Z = 3.7, MOVE_SPEED = 3.5, BLOCK_SLOW = .57, CROUCH_SLOW = .52, HOST_TICK = .04;
+  const YAW_LIMIT = 1.55, PITCH_MIN = -.28, PITCH_MAX = .32, EYE_Y = 1.64, CROUCH_EYE_DROP = .42;
+  const CROUCH_MODEL_DROP = .24, CROUCH_MODEL_SCALE = .78, CROUCH_TAU = .075, MODEL_YAW_OFFSET = Math.PI;
   const items = [
     { id: 'sneakers', name: 'Кроссовки перемотки', icon: '👟', desc: '+8% к скорости передвижения', kind: 'speed' },
     { id: 'pothelmet', name: 'Шлем-кастрюля', icon: '🪖', desc: '+30 к максимальному здоровью', kind: 'maxhp' },
     { id: 'foil', name: 'Тёплая фольга', icon: '🧤', desc: '+1 урон кулаком. Маленький апгрейд', kind: 'damage' },
-    { id: 'kick', name: 'Инструкция по карате', icon: '🦵', desc: 'Открывает сильный удар с ноги · Q', kind: 'kick' },
+    { id: 'kick', name: 'Инструкция по карате', icon: '🦵', desc: 'Открывает сильный удар с ноги · C', kind: 'kick' },
     { id: 'bubble', name: 'Пупырчатая броня', icon: '🫧', desc: 'Блок поглощает ещё 10% урона', kind: 'guard' },
     { id: 'compote', name: 'Банка бабушкиного компота', icon: '🫙', desc: 'Восстанавливает 45 здоровья прямо сейчас', kind: 'heal' },
   ];
   const $entry = $('#entry'), $game = $('#game'), $toast = $('#toast');
   let peer = null, conn = null, session = null, state = null, hostTimer = 0, heartbeat = 0, toastTimer = 0;
-  let input = { x: 0, z: 0, block: false, yawOffset: 0 }, viewYaw = 0, viewPitch = 0, aimYaw = 0, aimPitch = 0;
+  let input = freshInput(), viewYaw = 0, viewPitch = 0, aimYaw = 0, aimPitch = 0;
   let blockLatched = false;
   let keySet = new Set(), touchSet = new Set(), pending = new Map(), requestNo = 0;
   let lastSnapshotAt = 0, lastStateSig = '', currentOfferId = '', lastActionId = '', screenPhase = '', matchTimerUi = 0;
   let scene, camera, renderer, arenaReady = false, enemyRig = null, ownHands = {}, kickBoot = null, blockShield = null, worldFighters = new Map(), renderFrame = 0, bloodBits = [];
-  let hitMessageTimer = 0, punchAnimation = { left: 0, right: 0, kick: 0 }, actionSerial = 0, visualPositions = new Map(), worldMotion = new Map(), visualFrameAt = 0, lastMovementAt = 0;
+  let hitMessageTimer = 0, punchAnimation = { left: 0, right: 0, kick: 0 }, actionSerial = 0;
+  let visualPositions = new Map(), visualFrameAt = 0, crouchBlend = new Map(), predicted = null, renderView = null;
   const clamp = (n, min, max) => Math.max(min, Math.min(max, Number.isFinite(n) ? n : 0));
+  function freshInput() { return { x: 0, z: 0, block: false, crouch: false, yawOffset: 0 }; }
+  const baseYawOf = (id) => id === 'guest' ? Math.PI / 2 : -Math.PI / 2;
+  // Единый расчёт позы: используется и в snapshot(), и в канале pose.
+  const poseOf = (p) => ({ id: p.id, x: p.x, z: p.z, crouching: !!p.input?.crouch, blocking: !!p.input?.block, facingYaw: baseYawOf(p.id) + clamp(p.input?.yawOffset ?? 0, -YAW_LIMIT, YAW_LIMIT) });
+  // Общий шаг движения для хоста (25 Гц) и предсказания гостя (каждый кадр).
+  function moveStep(pos, v, speedFactor, dt) {
+    const vx = clamp(v?.x, -1, 1), vz = clamp(v?.z, -1, 1), mag = Math.hypot(vx, vz);
+    if (!mag) return { x: clamp(pos.x, -ARENA_X, ARENA_X), z: clamp(pos.z, -ARENA_Z, ARENA_Z) };
+    const speed = MOVE_SPEED * (Number.isFinite(speedFactor) ? speedFactor : 1) * (v?.block ? BLOCK_SLOW : 1) * (v?.crouch ? CROUCH_SLOW : 1);
+    return { x: clamp(pos.x + (vx / mag) * speed * dt, -ARENA_X, ARENA_X), z: clamp(pos.z + (vz / mag) * speed * dt, -ARENA_Z, ARENA_Z) };
+  }
+  function snapVisualToState() {
+    if (!state) return;
+    for (const p of state.players) {
+      const point = visualPositions.get(p.id);
+      if (point) { point.x = p.x; point.z = p.z; } else visualPositions.set(p.id, { x: p.x, z: p.z });
+    }
+    crouchBlend.clear(); predicted = null;
+  }
+  function makeView(s) {
+    return {
+      phase: s.phase, round: s.round, lastAction: s.lastAction || null,
+      players: (s.players || []).map((p) => ({
+        id: p.id, color: p.color, online: !!p.online, x: Number.isFinite(p.x) ? p.x : 0, z: Number.isFinite(p.z) ? p.z : 0,
+        hp: Number.isFinite(p.hp) ? p.hp : 0, maxHp: Number.isFinite(p.maxHp) ? p.maxHp : START_HP,
+        speed: Number.isFinite(p.speed) ? p.speed : 1, blocking: p.blocking === true, crouching: p.crouching === true,
+        facingYaw: Number.isFinite(p.facingYaw) ? p.facingYaw : baseYawOf(p.id),
+      })),
+    };
+  }
+  // Валидирует и применяет позы к renderView (одинаково для локального хоста и pose-сообщений гостя).
+  function applyPose(players) {
+    if (!renderView || !Array.isArray(players)) return;
+    for (const src of players.slice(0, 4)) {
+      if (!src || typeof src !== 'object' || (src.id !== 'host' && src.id !== 'guest')) continue;
+      if (!Number.isFinite(src.x) || !Number.isFinite(src.z) || !Number.isFinite(src.facingYaw)) continue;
+      const p = renderView.players.find((x) => x.id === src.id); if (!p) continue;
+      p.x = clamp(src.x, -ARENA_X, ARENA_X); p.z = clamp(src.z, -ARENA_Z, ARENA_Z);
+      p.crouching = src.crouching === true; p.blocking = src.blocking === true;
+      p.facingYaw = baseYawOf(src.id) + clamp(src.facingYaw - baseYawOf(src.id), -YAW_LIMIT, YAW_LIMIT);
+    }
+  }
   const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const cleanName = (s) => String(s || '').replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 18) || 'Боец';
   const randomCode = () => Array.from({ length: 8 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
@@ -29,20 +75,27 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   function namePrefill() { try { $('#nickname').value = localStorage.getItem('podval404-name') || ''; } catch {} }
   function rememberName(n) { try { localStorage.setItem('podval404-name', n); } catch {} }
   function newPlayer(id, name, index) {
-    return { id, name: cleanName(name), online: true, ready: false, color: index ? '#ff718f' : '#d8ff3f', hp: START_HP, maxHp: START_HP, x: index ? 3.2 : -3.2, z: 0, totalDamage: 0, coins: 0, speed: 1, bonusDamage: 0, guardBonus: 0, kick: false, perks: [], input: { x: 0, z: 0, block: false, yawOffset: 0 }, lastPunch: 0, lastKick: 0, lastSeen: Date.now() };
+    return { id, name: cleanName(name), online: true, ready: false, color: index ? '#ff718f' : '#d8ff3f', hp: START_HP, maxHp: START_HP, x: index ? 3.2 : -3.2, z: 0, totalDamage: 0, coins: 0, speed: 1, bonusDamage: 0, guardBonus: 0, kick: false, perks: [], input: freshInput(), lastPunch: 0, lastKick: 0, lastSeen: Date.now() };
   }
   function newState(code, name) { return { code, phase: 'lobby', round: 0, phaseEndsAt: 0, players: [newPlayer('host', name, 0)], lastAction: null, offers: null, offerId: '', winnerId: null, winReason: '', feed: [] }; }
   const playerById = (id) => state?.players.find((p) => p.id === id) || null;
   const me = () => playerById(session?.playerId);
   function snapshot() {
     const copy = JSON.parse(JSON.stringify(state));
-    for (const p of copy.players) { p.blocking = !!p.input?.block; p.crouching = !!p.input?.crouch; p.facingYaw = (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2) + Math.PI + clamp(p.input?.yawOffset ?? 0, -1.55, 1.55); delete p.input; delete p.lastPunch; delete p.lastKick; delete p.lastSeen; }
+    for (const p of copy.players) { Object.assign(p, poseOf(p)); delete p.input; delete p.lastPunch; delete p.lastKick; delete p.lastSeen; }
     return copy;
   }
   function broadcast() {
     if (!state) return;
     const snap = snapshot(); render(snap);
     if (session?.role === 'host' && conn?.open) { try { conn.send({ type: 'state', state: snap }); } catch {} }
+  }
+  // Компактный канал позы 25 Гц: хост обновляет свой renderView и шлёт гостю только движущиеся поля.
+  function broadcastPose() {
+    if (!state || session?.role !== 'host') return;
+    const players = state.players.filter((p) => p.online).map((p) => { const pose = poseOf(p); return { id: pose.id, x: pose.x, z: pose.z, crouching: pose.crouching, blocking: pose.blocking, facingYaw: pose.facingYaw }; });
+    applyPose(players);
+    if (conn?.open) { try { conn.send({ type: 'pose', at: Date.now(), players }); } catch {} }
   }
   function setScreen(phase) {
     const desired = phase === 'fight' ? 'fight' : phase === 'break' ? 'break' : phase === 'result' ? 'result' : 'lobby';
@@ -98,7 +151,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   function markGuestOffline(incoming = conn) {
     if (!state || incoming !== conn) return;
     const guest = playerById('guest');
-    if (guest?.online) { guest.online = false; guest.ready = false; guest.input = { x: 0, z: 0, block: false }; if (state.phase === 'fight' || state.phase === 'break') { state.phase = 'lobby'; state.round = 0; state.phaseEndsAt = 0; state.offers = null; state.offerId = ''; for (const p of state.players) { p.hp = p.maxHp; p.ready = false; p.totalDamage = 0; p.perks = []; p.speed = 1; p.bonusDamage = 0; p.guardBonus = 0; p.kick = false; p.maxHp = START_HP; } } toast('Соперник потерял связь. Матч сброшен к готовности.', true); broadcast(); }
+    if (guest?.online) { guest.online = false; guest.ready = false; guest.input = freshInput(); if (state.phase === 'fight' || state.phase === 'break') { state.phase = 'lobby'; state.round = 0; state.phaseEndsAt = 0; state.offers = null; state.offerId = ''; for (const p of state.players) { p.hp = p.maxHp; p.ready = false; p.totalDamage = 0; p.perks = []; p.speed = 1; p.bonusDamage = 0; p.guardBonus = 0; p.kick = false; p.maxHp = START_HP; p.input = freshInput(); } } snapVisualToState(); toast('Соперник потерял связь. Матч сброшен к готовности.', true); broadcast(); }
   }
   function acceptGuest(incoming) {
     const existing = playerById('guest');
@@ -146,11 +199,9 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     guest.lastSeen = now;
     if (message.type === 'input') {
       from._podInputTimes = (from._podInputTimes || []).filter((t) => now - t < 1000);
-      if (from._podInputTimes.length >= 120) return;
+      if (from._podInputTimes.length >= 40) return;
       from._podInputTimes.push(now);
-      if (session?.role === 'host' && state.phase === 'fight') advanceMovement(now);
-      guest.input = { x: clamp(message.x, -1, 1), z: clamp(message.z, -1, 1), block: message.block === true, crouch: message.crouch === true, yawOffset: clamp(message.yawOffset, -1.55, 1.55) };
-      if (session?.role === 'host' && state.phase === 'fight') broadcast();
+      guest.input = { x: clamp(message.x, -1, 1), z: clamp(message.z, -1, 1), block: message.block === true, crouch: message.crouch === true, yawOffset: clamp(message.yawOffset, -YAW_LIMIT, YAW_LIMIT) };
       return;
     }
     if (message.type === 'leave') { markGuestOffline(from); return; }
@@ -166,24 +217,16 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     if (message.type === 'welcome' || message.type === 'state') {
       if (message.type === 'welcome' && !state) enterRoom(session.code, 'guest', 'guest', message.state);
       else if (session) { state = message.state; render(state); }
+    } else if (message.type === 'pose') {
+      // Поза применяется только к renderView; авторитетное state не переписываем.
+      if (renderView && renderView.phase === 'fight' && state?.phase === 'fight') applyPose(message.players);
     } else if (message.type === 'response' && typeof message.id === 'string') {
       const pendingReq = pending.get(message.id); if (!pendingReq) return; pending.delete(message.id); clearTimeout(pendingReq.timer);
       if (message.error) pendingReq.reject(new Error(String(message.error).slice(0, 120))); else pendingReq.resolve(message.result);
     }
   }
   function startHeartbeat() {
-    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 33);
-  }
-  function advanceMovement(now = Date.now()) {
-    if (!state || state.phase !== 'fight') { lastMovementAt = now; return; }
-    const dt = lastMovementAt ? clamp((now - lastMovementAt) / 1000, 0, .1) : .02; lastMovementAt = now;
-    for (const p of state.players) {
-      if (!p.online) continue;
-      const v = p.input, mag = Math.hypot(v.x, v.z) || 1, blockScale = v.block ? .57 : 1, crouchScale = v.crouch ? .52 : 1;
-      const speed = 3.5 * p.speed * blockScale * crouchScale;
-      p.x = clamp(p.x + (v.x / mag) * speed * dt, -6.1, 6.1);
-      p.z = clamp(p.z + (v.z / mag) * speed * dt, -3.7, 3.7);
-    }
+    clearInterval(heartbeat); heartbeat = setInterval(() => { if (session?.role !== 'guest' || !conn?.open) return; const a = readInput(); try { conn.send({ type: 'input', x: a.x, z: a.z, block: a.block, crouch: a.crouch, yawOffset: a.yawOffset }); } catch {} }, 80);
   }
   function startHostClock() {
     clearInterval(hostTimer); hostTimer = setInterval(() => {
@@ -191,22 +234,27 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       const now = Date.now(), guest = playerById('guest');
       if (guest?.online && now - guest.lastSeen > 5500) { markGuestOffline(conn); return; }
       if (state.phase === 'fight') {
-        advanceMovement(now);
+        for (const p of state.players) {
+          if (!p.online) continue;
+          const next = moveStep(p, p.input, p.speed, HOST_TICK); p.x = next.x; p.z = next.z;
+        }
         if (now >= state.phaseEndsAt) endRound();
       } else if (state.phase === 'break' && now >= state.phaseEndsAt) {
         for (const p of state.players) if (!p.chosenOffer && state.offers?.[p.id]) applyItem(p, items[state.offers[p.id][Math.floor(Math.random() * 3)].itemIndex]);
         startRound();
       }
-      if (now - lastSnapshotAt >= 16) { lastSnapshotAt = now; broadcast(); }
-    }, 20);
+      broadcastPose();
+      if (now - lastSnapshotAt >= 100) { lastSnapshotAt = now; broadcast(); }
+    }, 40);
   }
   function startRound() {
-    state.round = Math.min(5, state.round + 1); state.phase = 'fight'; lastMovementAt = Date.now(); state.phaseEndsAt = Date.now() + ROUND_MS;
+    state.round = Math.min(5, state.round + 1); state.phase = 'fight'; state.phaseEndsAt = Date.now() + ROUND_MS;
     state.offers = null; state.offerId = '';
     const host = playerById('host'), guest = playerById('guest');
-    if (host) { host.hp = host.maxHp; host.x = -3.1; host.z = 0; host.input = { x: 0, z: 0, block: false, yawOffset: 0 }; }
-    if (guest) { guest.hp = guest.maxHp; guest.x = 3.1; guest.z = 0; guest.input = { x: 0, z: 0, block: false, yawOffset: 0 }; }
+    if (host) { host.hp = host.maxHp; host.x = -3.1; host.z = 0; host.input = freshInput(); }
+    if (guest) { guest.hp = guest.maxHp; guest.x = 3.1; guest.z = 0; guest.input = freshInput(); }
     state.lastAction = { id: `round-${state.round}-${Date.now()}`, kind: 'bell', at: Date.now() };
+    snapVisualToState();
     showRoundToast(`РАУНД ${state.round} · ПОЕХАЛИ`);
     broadcast();
   }
@@ -222,15 +270,21 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   function endRound() {
     if (state.round >= 5) { const a = playerById('host'), b = playerById('guest'); const winner = a.totalDamage === b.totalDamage ? null : a.totalDamage > b.totalDamage ? a : b; finishMatch(winner?.id || null, 'score'); return; }
     state.phase = 'break'; state.phaseEndsAt = Date.now() + BREAK_MS; state.offers = makeOffers(); state.offerId = `offer-${state.round}-${Date.now()}`;
-    for (const p of state.players) { p.chosenOffer = false; p.input = { x: 0, z: 0, block: false }; }
+    for (const p of state.players) { p.chosenOffer = false; p.input = freshInput(); }
     state.lastAction = { id: `break-${state.round}-${Date.now()}`, kind: 'bell', at: Date.now() };
     broadcast();
   }
-  function finishMatch(winnerId, reason) { state.phase = 'result'; state.phaseEndsAt = 0; state.winnerId = winnerId; state.winReason = reason; for (const p of state.players) p.input = { x: 0, z: 0, block: false }; broadcast(); }
+  function finishMatch(winnerId, reason) { state.phase = 'result'; state.phaseEndsAt = 0; state.winnerId = winnerId; state.winReason = reason; for (const p of state.players) p.input = freshInput(); broadcast(); }
   function showRoundToast(text) { const el = $('#roundToast'); el.textContent = text; el.classList.add('show'); setTimeout(() => el.classList.remove('show'), 1500); }
-  function attack(attacker, hand) {
+  function attack(attacker, body) {
     const now = Date.now();
     if (state.phase !== 'fight') throw new Error('Раунд сейчас не идёт.');
+    body = body && typeof body === 'object' ? body : {};
+    const hand = body.hand;
+    if (!attacker.input) attacker.input = freshInput();
+    // Удар строго по камере атакующего: угол из запроса (если конечное число), иначе из input-канала.
+    attacker.input.yawOffset = clamp(Number.isFinite(body.yawOffset) ? body.yawOffset : attacker.input.yawOffset, -YAW_LIMIT, YAW_LIMIT);
+    if (Object.prototype.hasOwnProperty.call(body, 'crouch')) attacker.input.crouch = body.crouch === true;
     if (hand === 'kick') {
       if (!attacker.kick) throw new Error('Сначала выбери предмет «Инструкция по карате».');
       if (now - attacker.lastKick < 3600) return { ok: false, reason: 'НОГА ОТДЫХАЕТ' };
@@ -244,19 +298,24 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     if (!target) throw new Error('Соперник не подключён.');
     const dx = target.x - attacker.x, dz = target.z - attacker.z, dist = Math.hypot(dx, dz);
     const baseDamage = hand === 'kick' ? 23 : 14 + attacker.bonusDamage;
-    const baseYaw = attacker.id === 'guest' ? Math.PI / 2 : -Math.PI / 2;
-    const yaw = baseYaw + clamp(attacker.input?.yawOffset, -1.55, 1.55);
+    const yaw = baseYawOf(attacker.id) + clamp(attacker.input.yawOffset, -YAW_LIMIT, YAW_LIMIT);
     const facing = dist ? ((dx / dist) * -Math.sin(yaw) + (dz / dist) * -Math.cos(yaw)) : 1;
     const hit = dist <= (hand === 'kick' ? 3.8 : 3.1) && facing >= .35;
+    const blocked = hit && !!target.input.block;
+    const dodged = hit && hand !== 'kick' && !!target.input.crouch;
     let damage = 0;
     if (hit) {
-      damage = Math.max(1, Math.round(baseDamage * (target.input.block ? Math.max(.22, .42 - target.guardBonus) : 1)));
+      // Порядок: baseDamage → блок (max(.22, .42 - guardBonus)) → «нырок» приседа ×0.7 (только рука) → round, минимум 1.
+      let raw = baseDamage;
+      if (blocked) raw *= Math.max(.22, .42 - target.guardBonus);
+      if (dodged) raw *= .7;
+      damage = Math.max(1, Math.round(raw));
       target.hp = Math.max(0, target.hp - damage); attacker.totalDamage += damage; attacker.coins += 4;
       const direction = target.x >= attacker.x ? 1 : -1; target.x = clamp(target.x + direction * .12, -6.1, 6.1);
     }
-    state.lastAction = { id: `${Date.now()}-${++actionSerial}`, actor: attacker.id, target: target.id, kind: hand, hit, damage, blocked: hit && target.input.block, at: now };
+    state.lastAction = { id: `${Date.now()}-${++actionSerial}`, actor: attacker.id, target: target.id, kind: hand, hit, damage, blocked, dodged, at: now };
     if (target.hp <= 0) finishMatch(attacker.id, 'knockout');
-    return { ok: true, hit, damage, blocked: target.input.block };
+    return { ok: true, hit, damage, blocked, dodged };
   }
   function applyItem(p, item) {
     if (!item) return;
@@ -277,7 +336,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       if (a?.online && b?.online && a.ready && b.ready) startRound();
       return { ready: p.ready };
     }
-    if (route === 'attack') return attack(p, body?.hand);
+    if (route === 'attack') return attack(p, body);
     if (route === 'pick') {
       if (state.phase !== 'break') throw new Error('Предметы выбирают только в перерыве.');
       if (p.chosenOffer) throw new Error('Ты уже выбрал предмет.');
@@ -304,7 +363,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     return new Promise((resolve, reject) => { const id = `${Date.now()}-${++requestNo}`; const timer = setTimeout(() => { pending.delete(id); reject(new Error('Хозяин не ответил.')); }, 7000); pending.set(id, { resolve, reject, timer }); try { conn.send({ type: 'request', id, route, body }); } catch { clearTimeout(timer); pending.delete(id); reject(new Error('Связь оборвалась.')); } });
   }
   function setInput(next) {
-    input = { x: clamp(next.x, -1, 1), z: clamp(next.z, -1, 1), block: !!next.block, crouch: !!next.crouch, yawOffset: clamp(next.yawOffset ?? viewYaw, -1.55, 1.55) };
+    input = { x: clamp(next.x, -1, 1), z: clamp(next.z, -1, 1), block: !!next.block, crouch: !!next.crouch, yawOffset: clamp(next.yawOffset ?? viewYaw, -YAW_LIMIT, YAW_LIMIT) };
     if (session?.role === 'host') { const p = playerById('host'); if (p) p.input = { ...input }; }
     else if (session?.role === 'guest' && conn?.open) { try { conn.send({ type: 'input', ...input }); } catch {} }
   }
@@ -350,6 +409,9 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   function render(s) {
     if (!session || !s) return;
     if (session.role === 'guest') state = s;
+    renderView = makeView(s);
+    if (s.phase !== 'fight') predicted = null;
+    if (s.phase === 'lobby') snapVisualToState();
     setScreen(s.phase);
     $('#roomCodeTop').textContent = s.code; $('#roomCode').textContent = s.code;
     if (s.phase === 'lobby') renderRoster(s);
@@ -362,15 +424,16 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
         $('#roundNo').textContent = `РАУНД ${s.round}/5`; $('#roundTimer').textContent = `${Math.max(0, Math.ceil((s.phaseEndsAt - Date.now()) / 1000))} СЕК`;
         $('#kickButton').classList.toggle('hidden', !self.kick);
         $('#blockButton').classList.toggle('pressed', input.block);
+        $('#crouchButton')?.classList.toggle('pressed', !!input.crouch);
       }
       if (s.lastAction?.id && s.lastAction.id !== lastActionId) {
         lastActionId = s.lastAction.id;
         if (s.lastAction.kind === 'left' || s.lastAction.kind === 'right' || s.lastAction.kind === 'kick') {
           if (s.lastAction.actor === session.playerId) animatePunch(s.lastAction.kind);
           if (s.lastAction.hit) spawnBlood(s.players.find((p) => p.id === s.lastAction.target));
-          if (s.lastAction.target === session.playerId && s.lastAction.hit) showHit(s.lastAction.blocked ? `БЛОК · −${s.lastAction.damage}` : `−${s.lastAction.damage} HP`);
+          if (s.lastAction.target === session.playerId && s.lastAction.hit) showHit(s.lastAction.blocked ? `БЛОК · −${s.lastAction.damage}` : s.lastAction.dodged ? `НЫРОК · −${s.lastAction.damage}` : `−${s.lastAction.damage} HP`);
         } else if (s.lastAction.kind === 'bell') {
-          if (s.phase === 'fight') { viewYaw = 0; viewPitch = 0; aimYaw = 0; aimPitch = 0; blockLatched = false; touchSet.delete('block'); updateInput(); }
+          if (s.phase === 'fight') { viewYaw = 0; viewPitch = 0; aimYaw = 0; aimPitch = 0; blockLatched = false; touchSet.delete('block'); touchSet.delete('crouch'); snapVisualToState(); updateInput(); }
           showRoundToast(s.phase === 'break' ? 'ПЕРЕРЫВ · 20 СЕКУНД' : `РАУНД ${s.round} · ПОЕХАЛИ`);
         }
       }
@@ -384,7 +447,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     const mount = $('#arena');
     try {
       scene = new THREE.Scene(); scene.background = new THREE.Color('#16151e'); scene.fog = new THREE.Fog('#16151e', 14, 34);
-      camera = new THREE.PerspectiveCamera(76, 1, .1, 80); camera.position.set(-3.1, 1.64, -1.05); scene.add(camera);
+      camera = new THREE.PerspectiveCamera(76, 1, .1, 80); camera.position.set(-3.1, EYE_Y, 0); scene.add(camera);
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' }); renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75)); renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.12; mount.appendChild(renderer.domElement);
       scene.add(new THREE.HemisphereLight('#d8e6ff', '#25202b', 2.1));
       const key = new THREE.DirectionalLight('#fff1d2', 3.4); key.position.set(-3, 10, 4); key.castShadow = true; key.shadow.mapSize.set(1024, 1024); scene.add(key);
@@ -447,7 +510,7 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
       if (e.pointerType === 'touch') {
         if (!touch || touch.id !== e.pointerId) return;
         const dx = e.clientX - touch.x, dy = e.clientY - touch.y; touch.x = e.clientX; touch.y = e.clientY;
-        aimYaw = clamp(aimYaw + dx * .006, -1.55, 1.55); aimPitch = clamp(aimPitch - dy * .004, -.28, .32);
+        aimYaw = clamp(aimYaw + dx * .006, -YAW_LIMIT, YAW_LIMIT); aimPitch = clamp(aimPitch - dy * .004, PITCH_MIN, PITCH_MAX);
       } else {
         const nx = clamp((e.clientX - rect.left) / Math.max(1, rect.width) - .5, -.5, .5);
         const ny = clamp((e.clientY - rect.top) / Math.max(1, rect.height) - .5, -.5, .5);
@@ -477,31 +540,75 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
     }
   }
   function animatePunch(which) { punchAnimation[which] = performance.now(); }
+  function smoothPoint(id, x, z, tau, dt) {
+    let point = visualPositions.get(id);
+    if (!point) { point = { x, z }; visualPositions.set(id, point); return point; }
+    const k = 1 - Math.exp(-dt / tau);
+    point.x += (x - point.x) * k; point.z += (z - point.z) * k;
+    return point;
+  }
+  function crouchAmount(id, crouching, dt) {
+    const target = crouching ? 1 : 0, prev = crouchBlend.has(id) ? crouchBlend.get(id) : target;
+    const value = prev + (target - prev) * (1 - Math.exp(-dt / CROUCH_TAU));
+    crouchBlend.set(id, value); return value;
+  }
   function renderWorld() {
     renderFrame = requestAnimationFrame(renderWorld);
-    if (!renderer || !state || state.phase !== 'fight') return;
-    const self = playerById(session?.playerId), enemy = state.players.find((p) => p.id !== session?.playerId && p.online);
+    if (!renderer || !renderView || renderView.phase !== 'fight') { visualFrameAt = 0; predicted = null; return; }
+    const selfId = session?.playerId;
+    const self = renderView.players.find((p) => p.id === selfId), enemy = renderView.players.find((p) => p.id !== selfId && p.online);
     if (!self || !enemy) return;
-    const now = performance.now(); const frameDelta = Math.min(.05, Math.max(0, (now - (visualFrameAt || now)) / 1000)); visualFrameAt = now; const follow = 1 - Math.exp(-24 * frameDelta); viewYaw += (aimYaw - viewYaw) * .2; viewPitch += (aimPitch - viewPitch) * .2; const visualPosition = (p) => { let v = visualPositions.get(p.id); if (!v) { v = { x: p.x, z: p.z }; visualPositions.set(p.id, v); } v.x += (p.x - v.x) * follow; v.z += (p.z - v.z) * follow; return v; }; let selfPos = visualPosition(self); if (session?.role === 'guest') { let predicted = visualPositions.get('__guest_prediction'); if (!predicted) { predicted = { x: self.x, z: self.z }; visualPositions.set('__guest_prediction', predicted); } const speed = 3.5 * (self.speed || 1) * (input.block ? .57 : 1) * (input.crouch ? .52 : 1); predicted.x = clamp(predicted.x + input.x * speed * frameDelta, -6.1, 6.1); predicted.z = clamp(predicted.z + input.z * speed * frameDelta, -3.7, 3.7); const correction = 1 - Math.exp(-12 * frameDelta); predicted.x += (self.x - predicted.x) * correction; predicted.z += (self.z - predicted.z) * correction; selfPos = predicted; } else visualPositions.delete('__guest_prediction'); camera.position.set(selfPos.x, 1.64 - (input.crouch || self.crouching ? .42 : 0), selfPos.z); const baseYaw = self.id === 'guest' ? Math.PI / 2 : -Math.PI / 2; camera.rotation.order = 'YXZ'; camera.rotation.y = baseYaw + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
-    // Keep the 3D opponent facing the camera and animate each visible blocky limb locally.
-    for (const p of state.players) {
-      if (p.id === self.id || !p.online) continue;
-      const rig = fighterFor(p); const t = now / 1000;
-      const awayX = p.x >= self.x ? 1 : -1; const recoil = state.lastAction?.target === p.id && state.lastAction.hit ? Math.max(0, 1 - (Date.now() - state.lastAction.at) / 300) : 0;
-      const enemyPos = visualPosition(p); let motion = worldMotion.get(p.id); if (!motion) { motion = { x: enemyPos.x, z: enemyPos.z, phase: 0, blend: 0 }; worldMotion.set(p.id, motion); } const speedNow = frameDelta > .001 ? Math.hypot(enemyPos.x - motion.x, enemyPos.z - motion.z) / frameDelta : 0; motion.x = enemyPos.x; motion.z = enemyPos.z; motion.blend += ((speedNow > .18 ? 1 : 0) - motion.blend) * (1 - Math.exp(-10 * frameDelta)); motion.phase += speedNow * 5.4 * frameDelta; rig.position.set(enemyPos.x + awayX * recoil * .14, .08 + Math.abs(Math.sin(motion.phase * 2)) * .045 * motion.blend - (p.crouching ? .24 : 0), enemyPos.z); rig.rotation.y = Number.isFinite(p.facingYaw) ? p.facingYaw : (p.id === 'guest' ? Math.PI / 2 : -Math.PI / 2); rig.scale.y = p.crouching ? .78 : 1; rig.rotation.z = recoil * awayX * -.12;
-      const blocking = !!p.blocking; rig.userData.shield.visible = blocking;
-      rig.userData.arms.forEach((arm, idx) => { const sideName = idx === 0 ? 'left' : 'right'; const act = state.lastAction; const punch = act?.actor === p.id && act.kind === sideName ? punchEnvelope((Date.now() - act.at) / 1000) : 0; arm.rotation.x = -.72 * (blocking ? 1 : 0) - .95 * punch + Math.sin(motion.phase + (idx === 0 ? Math.PI : 0)) * .24 * motion.blend; arm.rotation.z = (idx === 0 ? 1 : -1) * (.12 * punch); arm.position.z = .02 + .14 * (blocking ? 1 : 0) + .42 * punch; });
-      rig.userData.legs.forEach((leg, i) => { const act = state.lastAction, kick = act?.actor === p.id && act.kind === 'kick' ? punchEnvelope((Date.now() - act.at) / 1000, .7) : 0; leg.rotation.x = Math.sin(motion.phase + i * Math.PI) * .62 * motion.blend + (i === 0 ? 1 : -1) * kick * 1.15; });
+    const now = performance.now(), dt = visualFrameAt ? clamp((now - visualFrameAt) / 1000, .001, .05) : 1 / 60; visualFrameAt = now;
+    const act = renderView.lastAction;
+    // Своя позиция: хост сглаживает авторитетную (τ 40 мс), гость предсказывает тем же шагом движения, что и хост.
+    let selfX = self.x, selfZ = self.z;
+    if (session.role === 'guest') {
+      if (!conn?.open) { predicted = null; selfX = self.x; selfZ = self.z; }
+      else {
+        if (!predicted) predicted = { x: self.x, z: self.z };
+        const next = moveStep(predicted, readInput(), self.speed, dt);
+        predicted.x = next.x; predicted.z = next.z;
+        const ex = self.x - predicted.x, ez = self.z - predicted.z, err = Math.hypot(ex, ez);
+        if (err >= .6) { predicted.x = self.x; predicted.z = self.z; }
+        else if (err > 1e-4) { const k = 1 - Math.exp(-dt / .12); predicted.x += ex * k; predicted.z += ez * k; }
+        selfX = predicted.x; selfZ = predicted.z;
+      }
+    } else {
+      const point = smoothPoint(selfId, self.x, self.z, .04, dt); selfX = point.x; selfZ = point.z;
     }
-    const guarding = input.block ? 1 : 0;
+    const selfCrouch = crouchAmount(selfId, self.crouching, dt);
+    // Поворот не зависит от FPS: сглаженный viewYaw — единственный источник угла камеры и удара.
+    const turn = 1 - Math.exp(-14 * dt);
+    viewYaw += (aimYaw - viewYaw) * turn; viewPitch += (aimPitch - viewPitch) * turn;
+    camera.position.set(selfX, EYE_Y - CROUCH_EYE_DROP * selfCrouch, selfZ);
+    camera.rotation.order = 'YXZ'; camera.rotation.y = baseYawOf(selfId) + viewYaw; camera.rotation.x = THREE.MathUtils.degToRad(-4) + viewPitch; camera.rotation.z = 0;
+    // Соперник: позиция сглаживается τ 70 мс по pose 25 Гц; присед — общий плавный множитель 0..1.
+    {
+      const p = enemy, rig = fighterFor(p), t = now / 1000;
+      const awayX = p.x >= self.x ? 1 : -1; const recoil = act?.target === p.id && act.hit ? Math.max(0, 1 - (Date.now() - act.at) / 300) : 0;
+      const point = smoothPoint(p.id, p.x, p.z, .07, dt), c = crouchAmount(p.id, p.crouching, dt);
+      rig.position.set(point.x + awayX * recoil * .14, .08 + Math.sin(t * 3.2) * .025 - CROUCH_MODEL_DROP * c, point.z);
+      // Лицо модели смотрит вдоль +z, а направление прицела — вдоль -z, поэтому доворот на π.
+      rig.rotation.y = (Number.isFinite(p.facingYaw) ? p.facingYaw : baseYawOf(p.id)) + MODEL_YAW_OFFSET; rig.rotation.z = recoil * awayX * -.12; rig.scale.y = 1 - (1 - CROUCH_MODEL_SCALE) * c;
+      const blocking = !!p.blocking; rig.userData.shield.visible = blocking;
+      rig.userData.arms.forEach((arm, idx) => { const sideName = idx === 0 ? 'left' : 'right'; const punch = act?.actor === p.id && act.kind === sideName ? punchEnvelope((Date.now() - act.at) / 1000) : 0; arm.rotation.x = -.72 * (blocking ? 1 : 0) - .95 * punch; arm.rotation.z = (idx === 0 ? 1 : -1) * (.12 * punch); arm.position.z = .02 + .14 * (blocking ? 1 : 0) + .42 * punch; });
+      rig.userData.legs.forEach((leg, i) => { const kick = act?.actor === p.id && act.kind === 'kick' ? punchEnvelope((Date.now() - act.at) / 1000, .7) : 0; leg.rotation.x = Math.sin(t * 4 + i * Math.PI) * .035 + (i === 0 ? 1 : -1) * kick * 1.15; });
+    }
+    const guarding = self.blocking ? 1 : 0;
     if (blockShield) blockShield.visible = guarding > 0;
-    for (const [which, group] of Object.entries(ownHands)) { const start = punchAnimation[which]; const age = start ? (now - start) / 1000 : 99; const punch = punchEnvelope(age); const sign = which === 'left' ? 1 : -1; const windup = age >= 0 && age < .12 ? age / .12 : 0; group.position.x = sign * (.44 + .08 * windup - .22 * punch - .09 * guarding); group.position.y = -.56 - .035 * windup + .18 * guarding; group.position.z = -1.18 + .12 * windup - .56 * punch - .2 * guarding; group.rotation.x = .14 * windup - .68 * punch - .82 * guarding; group.rotation.y = sign * (-.1 * windup + .2 * punch + .12 * guarding); }
-    if (kickBoot) { const age = (now - punchAnimation.kick) / 1000; const k = age >= 0 && age < .48 ? Math.sin(Math.PI * age / .48) : 0; kickBoot.visible = k > .02; kickBoot.position.set(.03, -.78 + .3 * k, -1 - .8 * k); kickBoot.rotation.x = -.15 * k; }
+    for (const [which, group] of Object.entries(ownHands)) { const start = punchAnimation[which]; const age = start ? (now - start) / 1000 : 99; const punch = punchEnvelope(age); const sign = which === 'left' ? 1 : -1; const windup = age >= 0 && age < .12 ? age / .12 : 0; group.position.x = sign * (.44 + .08 * windup - .22 * punch - .09 * guarding); group.position.y = -.56 - .2 * selfCrouch - .035 * windup + .18 * guarding; group.position.z = -1.18 + .12 * windup - .56 * punch - .2 * guarding; group.rotation.x = .14 * windup - .68 * punch - .82 * guarding; group.rotation.y = sign * (-.1 * windup + .2 * punch + .12 * guarding); }
+    if (kickBoot) { const age = (now - punchAnimation.kick) / 1000; const k = age >= 0 && age < .48 ? Math.sin(Math.PI * age / .48) : 0; kickBoot.visible = k > .02; kickBoot.position.set(.03, -.78 - .2 * selfCrouch + .3 * k, -1 - .8 * k); kickBoot.rotation.x = -.15 * k; }
     for (let i = bloodBits.length - 1; i >= 0; i--) { const b = bloodBits[i], age = (now - b.born) / 1000; if (age > .72) { scene.remove(b.bit); b.bit.geometry.dispose(); b.bit.material.dispose(); bloodBits.splice(i, 1); continue; } b.bit.position.x += b.vx / 60; b.bit.position.y += (b.vy - age * 4) / 60; b.bit.position.z += b.vz / 60; b.bit.rotation.x += .08; b.bit.rotation.y += .06; }
     renderer.render(scene, camera);
   }
   async function doReady() { const p = me(); try { await api('ready', { ready: !p?.ready }); } catch (e) { toast(e.message, true); } }
-  async function doAttack(hand) { if (state?.phase !== 'fight') return; animatePunch(hand); try { const result = await api('attack', { hand }); if (result?.reason) showHit(result.reason); else if (result?.hit) showHit(result.blocked ? `БЛОК · −${result.damage}` : `ПОПАЛ · −${result.damage}`); else if (result?.ok) showHit('МИМО'); } catch (e) { toast(e.message, true); } }
+  async function doAttack(hand) {
+    if (state?.phase !== 'fight') return;
+    // Фиксируем текущий сглаженный угол камеры и присед в момент нажатия: доворот после нажатия не влияет.
+    updateInput(); const shot = readInput();
+    animatePunch(hand);
+    try { const result = await api('attack', { hand, yawOffset: shot.yawOffset, crouch: shot.crouch }); if (result?.reason) showHit(result.reason); else if (result?.hit) showHit(result.blocked ? `БЛОК · −${result.damage}` : result.dodged ? `НЫРОК · −${result.damage}` : `ПОПАЛ · −${result.damage}`); else if (result?.ok) showHit('МИМО'); } catch (e) { toast(e.message, true); }
+  }
   async function chooseOffer(slot) { try { await api('pick', { slot }); } catch (e) { toast(e.message, true); } }
   async function rematch() { try { await api('rematch'); } catch (e) { toast(e.message, true); } }
   async function copyRoomLink() { const link = `${location.origin}${location.pathname}?room=${session.code}`; try { await navigator.clipboard.writeText(link); toast('Ссылка на комнату скопирована'); } catch { toast(link); } }
@@ -511,6 +618,12 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   $('#blockButton').addEventListener('pointerdown', (e) => { e.preventDefault(); touchSet.add('block'); e.currentTarget.classList.add('pressed'); updateInput(); });
   ['pointerup', 'pointercancel', 'pointerleave'].forEach((ev) => $('#blockButton').addEventListener(ev, (e) => { touchSet.delete('block'); e.currentTarget.classList.remove('pressed'); updateInput(); }));
   $('#blockButton').addEventListener('click', () => { blockLatched = !blockLatched; $('#blockButton').classList.toggle('pressed', blockLatched); updateInput(); });
+  // Присед на мобильном — только удержание (без click-защёлки).
+  const crouchButton = $('#crouchButton');
+  if (crouchButton) {
+    crouchButton.addEventListener('pointerdown', (e) => { e.preventDefault(); touchSet.add('crouch'); crouchButton.classList.add('pressed'); try { crouchButton.setPointerCapture?.(e.pointerId); } catch {} updateInput(); });
+    ['pointerup', 'pointercancel', 'lostpointercapture', 'pointerleave'].forEach((ev) => crouchButton.addEventListener(ev, () => { if (!touchSet.has('crouch')) return; touchSet.delete('crouch'); crouchButton.classList.remove('pressed'); updateInput(); }));
+  }
   $('#rewardGrid').addEventListener('click', (e) => { const card = e.target.closest('[data-slot]'); if (card) chooseOffer(Number(card.dataset.slot)); });
   document.querySelectorAll('[data-dir]').forEach((button) => {
     const dir = button.dataset.dir;
@@ -527,6 +640,8 @@ import * as THREE from './three.module.js?v=podval404-arena-3';
   });
   document.addEventListener('keyup', (e) => { keySet.delete(e.code); updateInput(); });
   window.addEventListener('blur', () => { keySet.clear(); touchSet.clear(); updateInput(); });
+  // При сворачивании вкладки keyup может не прийти — сбрасываем удержания вручную.
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { keySet.clear(); touchSet.clear(); updateInput(); } });
   setInterval(() => { if (session) { updateInput(); if (state?.phase === 'fight' && session.role === 'host') broadcast(); if (state?.phase === 'fight' && session.role === 'guest' && conn?.open) { $('#roundTimer').textContent = `${Math.max(0, Math.ceil((state.phaseEndsAt - Date.now()) / 1000))} СЕК`; } if (state?.phase === 'break') $('#breakTimer').textContent = String(Math.max(0, Math.ceil((state.phaseEndsAt - Date.now()) / 1000))); } }, 100);
   window.addEventListener('beforeunload', () => { try { if (session?.role === 'guest' && conn?.open) conn.send({ type: 'leave' }); } catch {} });
   namePrefill();
